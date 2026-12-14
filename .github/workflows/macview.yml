@@ -1,11 +1,15 @@
 name: OpenNOW MacView x64
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [macview-x64-build-01]
+    paths: ['.github/workflows/macview.yml']
 permissions:
   contents: read
 jobs:
   portable:
     runs-on: windows-2025
-    timeout-minutes: 150
+    timeout-minutes: 115
     strategy:
       matrix:
         include:
@@ -72,7 +76,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          choco install llvm -y --no-progress
+          if (!(Test-Path "$env:ProgramFiles\LLVM\bin\libclang.dll")) { choco install llvm -y --no-progress }
           $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
           if (-not (Test-Path (Join-Path $llvmBin "clang.exe")) -or
               -not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
@@ -89,7 +93,7 @@ jobs:
           target: desktop
           arch: ${{ matrix.qt-arch }}
           modules: qtmultimedia qtshadertools ${{ runner.os == 'Linux' && 'qtwaylandcompositor' || '' }}
-          cache: true
+          cache: false
           cache-key-prefix: qt-target-${{ matrix.label }}
 
       - name: Build and cache SDL3
@@ -171,6 +175,7 @@ jobs:
         with:
           name: OpenNOW-MacView-x64-portable
           path: build/qt-packages/*.zip
+          retention-days: 2
           if-no-files-found: error
       - name: Build Windows installer
         shell: pwsh
@@ -188,4 +193,5 @@ jobs:
         with:
           name: OpenNOW-MacView-x64-installer
           path: build/qt-packages/*-setup.exe
+          retention-days: 2
           if-no-files-found: error
