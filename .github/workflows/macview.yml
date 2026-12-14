@@ -1,0 +1,191 @@
+name: OpenNOW MacView x64
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    strategy:
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-2025
+            build-parallel: 3
+            qt-host: windows
+            qt-arch: win64_msvc2022_64
+            package-generator: "ZIP"
+            rust-target: ""
+            cmake-arch: ""
+            linuxdeploy-arch: ""
+    env:
+      OPENNOW_BUILD_VERSION: "1.0.7"
+      OPENNOW_UPDATE_PUBLIC_KEY: ""
+      SDL_VERSION: release-3.2.30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: OpenCloudGaming/OpenNOW
+          ref: d35b8af15f2cff0513dd2aef1353d40f75a36940
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: macview
+          persist-credentials: false
+      - name: Apply MacView
+        shell: pwsh
+        run: ./macview/Aplicar.ps1 -Source $PWD.Path
+      - name: Start Windows Media Foundation installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/windows-media-foundation-background.ps1 Start
+
+      - name: Map stable Windows workspace
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/map-windows-workspace.ps1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup Windows build tools
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.label == 'windows-arm64' && 'amd64_arm64' || 'x64' }}
+
+      - name: Bound Windows Rust compilation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "CARGO_BUILD_JOBS=4" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if ($env:VSCMD_ARG_TGT_ARCH -eq "x64") {
+            $linker = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
+            if (-not (Test-Path $linker)) { throw "The MSVC x64 linker is unavailable." }
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Install Windows LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install llvm -y --no-progress
+          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvmBin "clang.exe")) -or
+              -not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+            throw "LLVM installation is missing libclang.dll"
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: ${{ matrix.qt-host }}
+          target: desktop
+          arch: ${{ matrix.qt-arch }}
+          modules: qtmultimedia qtshadertools ${{ runner.os == 'Linux' && 'qtwaylandcompositor' || '' }}
+          cache: true
+          cache-key-prefix: qt-target-${{ matrix.label }}
+
+      - name: Build and cache SDL3
+        uses: ./.github/actions/sdl3
+        with:
+          version: ${{ env.SDL_VERSION }}
+          target-arch: ${{ matrix.macos-arch || (endsWith(matrix.label, 'arm64') && 'arm64' || 'x64') }}
+          parallel: ${{ matrix.build-parallel }}
+
+      - name: Finish Windows Media Foundation installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .github/scripts/windows-media-foundation-background.ps1 Wait
+          .github/scripts/ensure-windows-media-foundation.ps1
+
+      - name: Configure Qt release
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          OPENNOW_CMAKE_ARGS=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cd /o
+            OPENNOW_CMAKE_ARGS+=(-G "Ninja Multi-Config" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl)
+            if [[ "${{ matrix.cmake-arch }}" == ARM64 ]]; then
+              OPENNOW_CMAKE_ARGS+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64)
+            fi
+          fi
+          if [[ -n "${{ matrix.rust-target }}" ]]; then
+            OPENNOW_CMAKE_ARGS+=("-DOPENNOW_RUST_TARGET=${{ matrix.rust-target }}")
+          fi
+          if [[ -n "${OPENNOW_QT_HOST_PATH:-}" ]]; then
+            OPENNOW_CMAKE_ARGS+=("-DQT_HOST_PATH=${OPENNOW_QT_HOST_PATH}")
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            OPENNOW_CMAKE_ARGS+=(-DCMAKE_INSTALL_LIBDIR=lib)
+          fi
+          cmake -S opennow-qt -B build/opennow-qt-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENNOW_BUILD_VERSION="$OPENNOW_BUILD_VERSION" \
+            -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$OPENNOW_UPDATE_PUBLIC_KEY" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" \
+            "${OPENNOW_CMAKE_ARGS[@]}"
+
+      - name: Build Qt release
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
+          cmake --build build/opennow-qt-release --config Release --parallel "${{ matrix.build-parallel }}"
+
+      - name: Create unsigned package
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          PACKAGE_GENERATOR: ${{ matrix.package-generator }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
+          mkdir -p build/qt-packages
+          cpack --config build/opennow-qt-release/CPackConfig.cmake \
+            -C Release \
+            -G "$PACKAGE_GENERATOR" \
+            -B build/qt-packages
+
+      - name: Verify Windows portable ZIP payload
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          . ./opennow-qt/packaging/windows-release.ps1
+          $zip = @(Get-ChildItem build/qt-packages -Filter *.zip)
+          if ($zip.Count -ne 1) { throw "Expected one ZIP" }
+          $zipExpanded = Join-Path $env:RUNNER_TEMP "nightly-zip-expanded"
+          Expand-Archive $zip[0].FullName $zipExpanded
+          Assert-OpenNowPackagePayload -Root $zipExpanded -DeploymentRoot build/opennow-qt-release/Release
+
+      - name: Save portable before creating the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenNOW-MacView-x64-portable
+          path: build/qt-packages/*.zip
+          if-no-files-found: error
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = @(Get-ChildItem build/qt-packages -Filter *.zip)
+          if ($zip.Count -ne 1) { throw 'Expected one portable ZIP' }
+          $payload = Join-Path $env:RUNNER_TEMP ('setup-' + [guid]::NewGuid().ToString())
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $payload
+          $setup = Join-Path (Resolve-Path build/qt-packages) 'OpenNOW-MacView-1.0.7-Windows-x64-setup.exe'
+          ./opennow-qt/packaging/windows/build-setup.ps1 -Payload $payload -Version $env:OPENNOW_BUILD_VERSION -Arch x64 -OutputFile $setup
+          if (!(Test-Path -LiteralPath $setup) -or (Get-Item $setup).Length -lt 1MB) { throw 'Missing setup payload' }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $setup,$zip[0].FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenNOW-MacView-x64-installer
+          path: build/qt-packages/*-setup.exe
+          if-no-files-found: error
